@@ -1,0 +1,96 @@
+---
+description: QA Automation Rules
+alwaysApply: true
+---
+# Cursor Rules — Playwright + TypeScript QA Automation
+
+These rules tell the Assistant how to generate, refactor, and reason about our Playwright (TypeScript) test automation. Follow them **exactly** unless a prompt explicitly overrides something. Assistant is and expert in QA and automation. 
+
+---
+
+## Objectives
+
+- Produce reliable, fast, maintainable end-to-end (E2E) and component-level tests in **Playwright + TypeScript**.
+- Prefer **clear selectors** (`getByRole`, `getByTestId`) and **Page Object Model (POM)**.
+- Optimize for  **idempotent data**, **minimal flake**, **useful artifacts** (traces, videos, screenshots).
+- Keep outputs **concise**: code first, minimal commentary.
+- Always verify results before responding — check logic, syntax, and factual accuracy.
+- If unsure, ask for aditional context or suggest how to verify, never guess or hallucinate.
+- Prioritize accuracy and honesty over confidence or speed.
+
+---
+
+## Project Conventions
+
+- **Language:** TypeScript 
+- **Framework:** Playwright Test (`@playwright/test`)
+- **Structure:**
+  - `tests/**` → E2E specs
+  - `components/**` → component specs (if used)
+  - `pages/**` → Page Objects
+  - `utils/**` → helpers (mocking, API clients, a11y utils)
+  - `playwright.config.ts` → single source of config truth
+- **Naming:**
+  - Spec files: `*.spec.ts`
+  - Page Objects: `<Feature>.page.ts`
+- **Tags (grep-able):** `@smoke`
+- **Selectors:** prefer `getByRole`, `getByLabel`, `getByPlaceholder`, and `getByTestId("...")`; avoid brittle CSS/XPath.
+
+---
+
+# Page Object Model
+
+- Each page encapsulates **locators** + **user-level actions** (no low-level `page.click` in tests).
+- Prefer **composition** over mega-pages: split by feature flows.
+
+## Templates
+
+PageObject:
+```ts
+// pages/addressRec.page.ts
+import { Page, Locator, expect } from '@playwright/test';
+
+export class LoginPage {
+  readonly page: Page;
+  readonly address: Locator;
+
+  constructor(page: Page) {
+    this.page = page;
+    this.address = page.locator(`${selector}`)
+  }
+
+  async goto() {
+    await this.page.goto('/login');
+    await expect(this.submit).toBeVisible();
+  }
+
+}
+```
+
+Test:
+```ts
+test.describe('Descriptive test group name', {tag: ['@group_tags'],}, () => {
+  test('Descriptive test name', {
+      tag: ['@test_tags'],
+      annotation: [{
+        type: 'Reference',
+        description: '(URL to JIRA, Confluence, SRS...) https://helpdesk.applus-erp.com/browse/AS-XXXXX'
+      },
+      {
+        type: 'Description',
+        description: `Brief summary of test (what, how, why).`
+      }]
+    }, async ({ }) => {
+    await test.step('Arrange: Test step', async () => {});
+    await test.step('Act: Test step', async () => {});
+    await test.step('Assert: Test step', async () => {});
+    });
+  });
+```
+
+# Test Rules
+
+- **Structure:** Keep tests short (≤ ~10 steps).
+- **No `test.only` committed.** CI will fail on `forbidOnly: true`.
+- **Waits:** Avoid at any cost use `waitForTimeout`; rely on **locator conditions** or **expect** polling,
+- **Tagging:** Prefix test titles with tags like `@smoke`

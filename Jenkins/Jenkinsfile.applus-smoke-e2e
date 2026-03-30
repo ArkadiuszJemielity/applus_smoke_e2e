@@ -1,0 +1,156 @@
+pipeline {
+    parameters {
+        string(name: 'PRODUCT_BRANCH_NAME', defaultValue: "develop-v9", description: "Branch that should be tested")
+        string(name: 'TEST_TAGS', defaultValue: "", description: "Execution of tests with tags in the Format '@smoke' or '@smoke | ...' if multiple tags.")
+    }
+    options {
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '8'))
+        timeout(time: 2, unit: 'HOURS')
+        skipDefaultCheckout(true)
+    }
+    environment {
+        GIT_SSH_KEY = credentials('bitbucket.applus-erp.com-jenkins-ssh-private-key')
+        GIT_SSH_COMMAND = 'ssh -i $GIT_SSH_KEY -o StrictHostKeyChecking=no'
+        BUILD_AGENT_IMAGE_NAME = 'infrastructure/nld/build-agent-linux'
+        HARBOR_REGISTRY_URL = 'https://harbor.applus-erp.com'
+        HARBOR_REGISTRY_CREDENTIALS_ID = 'harbor.applus-erp.com-jenkins-server-pat'
+    }
+    agent {
+        kubernetes {
+            cloud 'linux'
+            defaultContainer 'build-agent-linux'
+            yaml renderPodTemplate(imageName: 'build-agent-linux', imageTag: 'v10.0.0')
+        }
+    }
+    stages {
+        stage('Exit First Interactive Run') {
+            steps {
+                // Abort first interactive run to let build parameters load.
+                abortFirstInteractiveRun()
+            }
+        }
+        stage('Validate Parameters') {
+            steps {
+                script {
+                    if (!params.PRODUCT_BRANCH_NAME?.trim()) {
+                        error "Parameter PRODUCT_BRANCH_NAME is required."
+                    }
+                }
+            }
+        }
+        stage('Set Description') {
+            steps {
+                script {
+                    currentBuild.displayName = "${env.BUILD_NUMBER}: " + params.PRODUCT_BRANCH_NAME
+                }
+            }
+        }
+        stage('Checkout') {
+            steps {
+                sh """
+                    git clone ssh://git@bitbucket.applus-erp.com:7999/productdevelopment/applus_smoke_e2e.git .
+                    git checkout ${branchName()}
+                """
+            }
+        }
+        stage('Build Tests') {
+            steps {
+                sh """
+                    npm install
+                    npx playwright install chromium
+                    """
+            }
+        }
+        stage('Trigger build and deploy job') {
+            when {
+                expression {
+                    return (params.PRODUCT_BRANCH_NAME);
+                }
+            }
+            steps {
+                script{
+                    println "Trigger Build & Deploy Job for branch ${params.PRODUCT_BRANCH_NAME.trim()}"
+
+                    def buildResult = build(
+                        job: "nld/Build and Deploy",
+                        parameters: [
+                            string(name: 'BRANCH_NAME', value: params.PRODUCT_BRANCH_NAME.trim()),
+                        ],
+                        wait: true
+                    )
+
+                    def desc = buildResult.getDescription()
+                    def parts = desc.split(": ")
+                    def url = parts.size() > 1 ? parts[1].trim() : ""
+                    if(url == ""){
+                        error "Build does not provide a URL in description"
+                    } else {
+                        env.CI_URL = url
+                        println "Set ENV for BaseUrl to CI url: ${env.CI_URL}"
+                    }
+                }
+            }
+        }
+        stage('Delay for AppServer Startup (5 mins)') {
+            steps {
+                echo 'Waiting for 10 minutes so AppServer functions properly...'
+                sleep time: 10, unit: 'MINUTES'
+                sh("curl -s ${env.CI_URL}/Home/default.aspx &> /dev/null")
+            }
+        }
+        stage('Test Execution') {
+            steps {
+                script{
+                    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                        if (params.TEST_TAGS.trim() != ""){
+                            sh("npm run test -- --grep '${params.TEST_TAGS.trim()}'")
+                        } else {
+                            sh("npm run test")
+                        }
+                    }
+                }
+            }
+        }
+        stage('Publish Test Report') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                    script {
+                        publishHTML([
+                            allowMissing         : false,
+                            alwaysLinkToLastBuild: true,
+                            keepAll              : true,
+                            reportDir            : './playwright-report',
+                            reportFiles          : 'index.html',
+                            reportName: "REPORT: " + currentBuild.displayName,
+                            reportTitles: "REPORT: " + currentBuild.displayName
+                        ])
+                        junit '**/junit-report.xml'
+                    }
+                }
+            }
+        }
+        stage('Teardown Test System'){
+            steps {
+                script {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                        build(
+                            job: "nld/next-level-applus-deployment/deploy-applus",
+                            parameters: [
+                                string(name: 'ACTION', value: "TEARDOWN"),
+                                string(name: 'BRANCH_NAME', value: params.PRODUCT_BRANCH_NAME.trim()),
+                            ],
+                            wait: true
+                        )
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            cleanup()
+        }
+    }
+}
+

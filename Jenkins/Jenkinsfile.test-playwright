@@ -1,0 +1,176 @@
+properties([
+  parameters([
+    string(name: 'APPLUS_BRANCH', defaultValue: 'develop-v9', description: 'APplus branch to test against, example: develop-v9'),
+    string(name: 'APPLUS_CHANGE_ID', defaultValue: '', description: 'APplus change id. Necessary if a App- or WebServer image of a PR should be built.'),
+    string(name: 'APPLUS_VERSION', defaultValue: 'v9', description: 'APplus version to test against, example: v9 or v7.'),
+    string(name: 'DESCRIPTION', defaultValue: '', description: 'Test Description (visible in Jenkins)'),
+    booleanParam(name: 'BUILD_APPSERVER', defaultValue: false, description: 'Build fresh AppServer image prior to executing tests.'),
+    booleanParam(name: 'BUILD_WEBSERVER', defaultValue: false, description: 'Build fresh WebServer image prior to executing tests.'),
+  ])
+])
+pipeline {
+  options {
+    skipDefaultCheckout(true)
+    disableConcurrentBuilds()
+    buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '8'))
+    timeout(time: 2, unit: 'HOURS')
+  }
+  environment {
+    DOCKER_JOB_ID = dockerCreateJob()
+  }
+  agent {
+    label "windows"
+  }
+  stages {
+    stage('Exit First Interactive Run') {
+      steps {
+        // Abort first interactive run to let build parameters load.
+        abortFirstInteractiveRun()
+      }
+    }
+    stage('Validate Parameters') {
+      steps {
+        script {
+          if (!params.APPLUS_BRANCH?.trim()) {
+            error "Parameter APPLUS_BRANCH is required."
+          }
+        }
+      }
+    }
+    stage('Set Description') {
+      steps {
+        script {
+          if (params.DESCRIPTION) {
+            currentBuild.displayName = params.DESCRIPTION
+            currentBuild.description = params.DESCRIPTION
+          }
+        }
+      }
+    }
+    stage('Checkout Code') {
+      steps {
+        script {
+          def files = ['/Jenkins']
+          sparseCheckoutPrAware(scm: scm, files: files)
+        }
+      }
+    }
+    stage('Parallel Build Jobs') {
+      when {
+        anyOf {
+          expression { params.BUILD_APPSERVER }
+          expression { params.BUILD_WEBSERVER }
+        }
+      }
+      parallel {
+        stage('AppServer') {
+          when {
+            expression { params.BUILD_APPSERVER }
+          }
+          steps {
+            script {
+              buildJobPrAware([
+                folder: "ProductDevelopment/applus-pipelines-v3",
+                project   : "build-appserver",
+                branch    : params.APPLUS_CHANGE_ID ? params.APPLUS_CHANGE_ID : params.APPLUS_BRANCH,
+                wait      : true
+              ])
+            }
+          }
+        }
+        stage('WebServer') {
+          when {
+            expression { params.BUILD_WEBSERVER }
+          }
+          steps {
+            script {
+              buildJobPrAware([
+                folder: "ProductDevelopment/applus-pipelines-v3",
+                project   : "build-webserver",
+                branch    : params.APPLUS_CHANGE_ID ? params.APPLUS_CHANGE_ID : params.APPLUS_BRANCH,
+                wait      : true
+              ])
+            }
+          }
+        }
+      }
+    }
+    stage('Start APplus') {
+      steps {
+        withEnv(['MIGRATE_DATABASE=true', 'MSSQL_TAG=master']) {
+          startAPplus([
+            database      : 'selenium',
+            services      : ['mssql', 'appserver', 'webserver'],
+            applusVersion : params.APPLUS_VERSION,
+            applusBranch  : params.APPLUS_BRANCH
+          ])
+          dockerWaitForContainer('appserver', 600)
+        }
+      }
+    }
+    stage('PlayWright Pipeline') {
+      agent {
+        docker(agentPlayWright('master'))
+      }
+      stages {
+        stage('Build Tests') {
+          steps {
+            powershell """
+                npm install
+                npx playwright install chromium
+                """
+          }
+        }
+        stage('Wait for WebServer to be ready') {
+          steps {
+            script{
+              bat "%WORKSPACE%\\Jenkins\\check-webserver-ready.bat"
+            }
+          }
+        }
+        stage('Run Tests') {
+          steps {
+            withEnv(['BASE_URL=http://webserver/develop']) {
+              catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                script{
+                  def testCommand = "npm run test"
+                  powershell """
+                    Start-Sleep -Seconds 60
+                    Invoke-RestMethod -Uri 'http://webserver/develop/WebObjects/AboutAPplus.aspx' -Method Get -UseBasicParsing
+                    ${testCommand}
+                  """
+                }
+              }
+            }
+          }
+        }
+        stage('Publish Test Report') {
+          steps {
+            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+              script {
+             
+                publishHTML([
+                  allowMissing         : false,
+                  alwaysLinkToLastBuild: true,
+                  keepAll              : true,
+                  reportDir            : './playwright-report',
+                  reportFiles          : 'index.html',
+                  reportName           : 'E2E Report'
+                ])
+
+                junit '**/junit-report.xml'
+
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  post {
+    always {
+      cleanup()
+    }
+  }
+}
+
